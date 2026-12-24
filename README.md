@@ -35,7 +35,7 @@ Ensure the following helper modules are present in your project directory alongs
 1. **Clone the repository:**
    ```bash
    git clone https://github.com/balakumarm-creator/Native_ETI_Analyzer
-   cd native-eti-analyzer
+   cd Native_ETI_Analyzer
 2. **Launch the application:**
    ```bash
    py native_eti_analyzer_enhanced.py
