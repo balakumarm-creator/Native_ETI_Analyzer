@@ -39,3 +39,7 @@ Ensure the following helper modules are present in your project directory alongs
 2. **Launch the application:**
    ```bash
    py native_eti_analyzer_enhanced.py
+
+## Disclaimer
+The software is under development and most likely contains errors.
+This software is provided "as is", without warranty of any kind, express or implied. The author(s) assume no responsibility or liability for any errors, omissions, or damages resulting from the use of this tool or the interpretation of its output. Users are responsible for verifying results and ensuring compliance with applicable policies and regulations.
