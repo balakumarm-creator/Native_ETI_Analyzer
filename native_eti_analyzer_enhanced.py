@@ -1,7 +1,7 @@
 """Native ETI(NI) prototype, no ETISnoop. Python 3.10+; PyQt6 GUI optional.
 Raw ETI frames only. Service discovery is best-effort and reports uncertainty.
 """
-import argparse, json, struct, sys, traceback
+import argparse, json, struct, sys, traceback, threading, time, math
 from pathlib import Path
 from eti_pad_pipeline import decode_mp2_pad
 from dabplus_pad import decode_dabplus_stream
@@ -91,22 +91,47 @@ def decode_figs(fic, catalog):
             except (IndexError,ValueError): pass
             off+=1+length
 
-def analyze(path, position=0, limit=0, output='results', codec='auto'):
+class AnalysisCancelled(Exception):
+    pass
+
+def analyze(path, position=0, limit=0, output='results', codec='auto', progress=None, cancel_event=None):
+    def check():
+        if cancel_event is not None and cancel_event.is_set():
+            raise AnalysisCancelled('Cancelled by user')
+    def notify(percent, stage):
+        if progress is not None:
+            progress(max(0, min(100, int(percent))), stage)
+    check()
+    notify(0, 'Starting ETI analysis')
     out=Path(output); out.mkdir(parents=True,exist_ok=True)
     catalog={'ensemble_id':None,'ensemble_label':None,'services':{},'subchannels':{},
              'service_organization_seen':False,'valid_fibs':0,'fib_crc_errors':0,
              'frames':0,'frame_errors':0,'streams':[]}
     raw=out/f'{Path(path).stem}_sub{position}.bin'
-    with raw.open('wb') as stream:
-        for _,b in frames(path,limit):
-            try: p=parse_frame(b)
-            except ValueError:
-                catalog['frame_errors']+=1; continue
-            catalog['frames']+=1
-            if not catalog['streams']: catalog['streams']=p['stcs']
-            decode_figs(p['fic'],catalog)
-            if position>=len(p['streams']): raise ValueError('Selected subchannel position not present')
-            stream.write(p['streams'][position])
+    expected=max(1, min(limit, Path(path).stat().st_size // FRAME) if limit else Path(path).stat().st_size // FRAME)
+    try:
+        with raw.open('wb') as stream:
+            for n, b in frames(path, limit):
+                check()
+                if n % 100 == 0:
+                    notify(5 + 35*n/expected, f'Extracting ETI: {n}/{expected} frames')
+                try:
+                    frame=parse_frame(b)
+                except ValueError:
+                    catalog['frame_errors']+=1
+                    continue
+                catalog['frames']+=1
+                if not catalog['streams']:
+                    catalog['streams']=frame['stcs']
+                decode_figs(frame['fic'],catalog)
+                if position >= len(frame['streams']):
+                    raise ValueError('Selected subchannel position not present')
+                stream.write(frame['streams'][position])
+    except BaseException:
+        raw.unlink(missing_ok=True)
+        raise
+    check()
+    notify(40, 'Decoding DLS / DL+ / SLS PAD')
     if not catalog['frames']: raise ValueError('No valid ETI frames')
     result={'eti_file':str(path),'subchannel_position':position,'codec':'unknown',
             'messages':[],'slides':[],'dls_diagnostics':{},'native_eti':catalog,
@@ -120,13 +145,19 @@ def analyze(path, position=0, limit=0, output='results', codec='auto'):
             result.update(decoded); result['codec']=kind
             break
         except Exception as exc: failures.append(f'{kind}: {exc}')
+    check()
+    notify(65, 'Collecting ensemble FIGs')
     result['decode_warnings']=failures
     result['dlplus_tags'] = [{**m['dlplus_tag'], 'elapsed_seconds':m.get('time_seconds'), 'audio_frame':m.get('audio_frame'), 'service_id':m.get('service_id')} for m in result.get('messages', []) if isinstance(m,dict) and 'dlplus_tag' in m]
     from fig_interactive_report_extended import collect
     result['fig_analysis'] = collect(path, limit)
+    check()
+    notify(80, 'Mapping services')
     from service_mapping import map_services
     from per_service_fig import summarize
     mapping = map_services(path, limit)
+    check()
+    notify(95, 'Generating reports')
     result['per_service_fig'] = summarize(result['fig_analysis'], mapping['rows'])
     result['service_catalog'] = mapping['rows']
     result['ensemble_id'] = mapping.get('ensemble_id') or catalog.get('ensemble_id')
@@ -143,21 +174,37 @@ def analyze(path, position=0, limit=0, output='results', codec='auto'):
         result['service_mapping_warning'] = ('No unique service mapping for ETI position ' + str(position))
 
     result['decode_status']='decoded' if result['codec']!='unknown' else 'not decoded (not evidence of absent PAD)'
+    check()
     jsonfile=out/f'{Path(path).stem}_sub{position}_report.json'
     jsonfile.write_text(json.dumps(result,indent=2,default=str),encoding='utf-8')
     result['html_report']=write_html_report(result,out/f'{Path(path).stem}_sub{position}_report.html')
+    notify(100, 'Complete')
     return result
 
 def gui():
     from PyQt6.QtWidgets import (QApplication,QWidget,QVBoxLayout,QHBoxLayout,QPushButton,QLineEdit,
-                                 QLabel,QSpinBox,QComboBox,QFileDialog,QTextEdit,QMessageBox,QTableWidget,QTableWidgetItem,QAbstractItemView)
-    from PyQt6.QtCore import QThread,pyqtSignal
+                                 QLabel,QSpinBox,QComboBox,QFileDialog,QTextEdit,QMessageBox,QTableWidget,QTableWidgetItem,QAbstractItemView,QProgressBar,QGroupBox,QHeaderView,QSplitter)
+    from PyQt6.QtCore import QThread,pyqtSignal,QTimer,QSettings
+    from PyQt6.QtGui import QPalette,QColor
     class Worker(QThread):
-        done=pyqtSignal(object); failed=pyqtSignal(str)
-        def __init__(self,args): super().__init__(); self.args=args
+        done=pyqtSignal(object)
+        failed=pyqtSignal(str)
+        progress=pyqtSignal(int,str)
+        cancelled=pyqtSignal()
+        def __init__(self,args):
+            super().__init__()
+            self.args=args
+            self.stop_event=threading.Event()
+        def cancel(self):
+            self.stop_event.set()
         def run(self):
-            try:self.done.emit(analyze(*self.args))
-            except Exception:self.failed.emit(traceback.format_exc())
+            try:
+                result=analyze(*self.args, progress=self.progress.emit, cancel_event=self.stop_event)
+                self.done.emit(result)
+            except AnalysisCancelled:
+                self.cancelled.emit()
+            except Exception:
+                self.failed.emit(traceback.format_exc())
     class MapWorker(QThread):
         done=pyqtSignal(object); failed=pyqtSignal(str)
         def __init__(self,path): super().__init__(); self.path=path
@@ -168,8 +215,15 @@ def gui():
             except Exception:self.failed.emit(traceback.format_exc())
     class Window(QWidget):
         def __init__(self):
-            super().__init__(); self.setWindowTitle('Native ETI Analyzer - Experimental'); self.resize(820,570)
-            v=QVBoxLayout(self); row=QHBoxLayout(); self.path=QLineEdit(); row.addWidget(QLabel('ETI file'));row.addWidget(self.path)
+            super().__init__(); self.setWindowTitle('Native ETI Analyzer | Engineering Workspace'); self.resize(1100,760)
+            v=QVBoxLayout(self); v.setSpacing(12); v.setContentsMargins(22,18,22,18)
+            title=QLabel('Native ETI Analyzer'); title.setObjectName('pageTitle'); v.addWidget(title)
+            subtitle=QLabel('DAB / DAB+  |  FIC & FIG  |  DLS / DL+ / SLS  |  HTML reports'); subtitle.setObjectName('subtitle'); v.addWidget(subtitle)
+            self.theme_button=QPushButton('Dark mode'); self.theme_button.setCheckable(True)
+            self.theme_button.setToolTip('Switch between light and dark appearance')
+            self.theme_button.toggled.connect(self.toggle_theme)
+            v.addWidget(self.theme_button,0)
+            row=QHBoxLayout(); self.path=QLineEdit(); self.path.setPlaceholderText('Select an ETI(NI) recording...'); row.addWidget(QLabel('ETI file'));row.addWidget(self.path)
             browse=QPushButton('Browse');browse.clicked.connect(self.browse);row.addWidget(browse);v.addLayout(row)
             row=QHBoxLayout();row.addWidget(QLabel('Service'))
             self.services=QComboBox();self.services.addItem('Manual subchannel selection',None)
@@ -180,14 +234,40 @@ def gui():
             row.addWidget(QLabel('Frames'));self.count=QSpinBox();self.count.setRange(0,1000000);self.count.setSpecialValueText("Full recording");self.count.setValue(0);row.addWidget(self.count)
             self.codec=QComboBox();self.codec.addItems(['auto','mp2','dabplus']);row.addWidget(self.codec);v.addLayout(row)
             row=QHBoxLayout();self.go=QPushButton('Analyze + HTML report');self.go.clicked.connect(self.run_analysis);row.addWidget(self.go)
-            self.output=QLineEdit(str(Path.cwd()/'reports'));row.addWidget(self.output);v.addLayout(row)
+            self.output=QLineEdit(str(Path.cwd()/'reports'));self.output.setPlaceholderText('Output directory');row.addWidget(self.output)
+            self.cancel_button=QPushButton('Cancel')
+            self.cancel_button.setEnabled(False)
+            self.cancel_button.clicked.connect(self.cancel_analysis)
+            row.addWidget(self.cancel_button)
+            v.addLayout(row)
+            self.progressbar=QProgressBar()
+            self.progressbar.setRange(0,100); self.progressbar.setValue(0); self.progressbar.setFormat('%p% complete')
+            self.stage_label=QLabel('Ready')
+            self.time_label=QLabel('Elapsed: 00:00:00 | ETA: --:--:--')
+            v.addWidget(self.progressbar)
+            v.addWidget(self.stage_label)
+            v.addWidget(self.time_label)
+            self.started_at=None
+            self.timer=QTimer(self)
+            self.timer.setInterval(1000)
+            self.timer.timeout.connect(self.refresh_time)
             self.table=QTableWidget(0,6)
             self.table.setHorizontalHeaderLabels(['Ensemble ID','Service','Service ID','SubChId','ETI Position','Bitrate (kbps)'])
             self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
             self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             self.table.cellClicked.connect(self.table_selected)
-            v.addWidget(self.table)
-            self.text=QTextEdit();self.text.setReadOnly(True);v.addWidget(self.text)
+            self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            self.table.setAlternatingRowColors(True)
+            splitter=QSplitter()
+            services_panel=QGroupBox('Discovered services'); sv=QVBoxLayout(services_panel); sv.addWidget(self.table)
+            splitter.addWidget(services_panel)
+            self.text=QTextEdit();self.text.setReadOnly(True);self.text.setPlaceholderText('Analysis results and diagnostics will appear here.')
+            results_panel=QGroupBox('Analysis details'); rv=QVBoxLayout(results_panel);rv.addWidget(self.text)
+            splitter.addWidget(results_panel);splitter.setSizes([580,420]);v.addWidget(splitter,1)
+        def toggle_theme(self, enabled):
+            self.theme_button.setText('Light mode' if enabled else 'Dark mode')
+            apply_theme(enabled)
+            QSettings('NativeETIAnalyzer', 'Desktop').setValue('dark_mode', enabled)
         def browse(self):
             p,_=QFileDialog.getOpenFileName(self,'Open ETI recording','','ETI files (*.eti *.ni *.raw);;All files (*)')
             if p:
@@ -231,14 +311,125 @@ def gui():
         def service_changed(self,index):
             pos=self.services.itemData(index)
             if pos is not None:self.pos.setValue(int(pos))
+        @staticmethod
+        def format_seconds(value):
+            value=max(0,int(value))
+            h, remainder=divmod(value,3600)
+            m, sec=divmod(remainder,60)
+            return f'{h:02d}:{m:02d}:{sec:02d}'
+        def refresh_time(self):
+            if self.started_at is None:
+                return
+            elapsed=time.monotonic()-self.started_at
+            pct=self.progressbar.value()
+            eta='calculating...'
+            if 5 <= pct < 100 and elapsed >= 5:
+                eta=self.format_seconds(elapsed*(100-pct)/pct)
+            elif pct == 100:
+                eta='00:00:00'
+            self.time_label.setText(f'Elapsed: {self.format_seconds(elapsed)} | ETA: {eta} (approx.)')
+        def on_progress(self,pct,stage):
+            self.progressbar.setValue(pct)
+            self.stage_label.setText(stage)
+            self.refresh_time()
         def run_analysis(self):
-            self.go.setEnabled(False);self.text.setPlainText('Analyzing...')
+            if not Path(self.path.text()).is_file():
+                self.text.setPlainText('Choose an existing ETI file first.')
+                return
+            self.go.setEnabled(False)
+            self.cancel_button.setEnabled(True)
+            self.progressbar.setValue(0)
+            self.stage_label.setText('Starting')
+            self.text.setPlainText('Analyzing...')
+            self.started_at=time.monotonic()
+            self.timer.start()
             self.worker=Worker((self.path.text(),self.pos.value(),self.count.value(),self.output.text(),self.codec.currentText()))
-            self.worker.done.connect(self.finished);self.worker.failed.connect(self.failed);self.worker.start()
-        def finished(self,r):
-            self.go.setEnabled(True);self.text.setPlainText(json.dumps(r,indent=2,default=str))
-        def failed(self,error):self.go.setEnabled(True);self.text.setPlainText(error)
-    app=QApplication(sys.argv);w=Window();w.show();sys.exit(app.exec())
+            self.worker.progress.connect(self.on_progress)
+            self.worker.done.connect(self.finished)
+            self.worker.failed.connect(self.failed)
+            self.worker.cancelled.connect(self.analysis_cancelled)
+            self.worker.start()
+        def cancel_analysis(self):
+            self.cancel_button.setEnabled(False)
+            self.stage_label.setText('Cancellation requested...')
+            self.worker.cancel()
+        def end_run(self,status):
+            self.timer.stop()
+            self.refresh_time()
+            self.stage_label.setText(status)
+            self.go.setEnabled(True)
+            self.cancel_button.setEnabled(False)
+        def finished(self,result):
+            self.progressbar.setValue(100)
+            self.end_run('Complete')
+            self.text.setPlainText(json.dumps(result,indent=2,default=str))
+        def failed(self,error):
+            self.end_run('Failed')
+            self.text.setPlainText(error)
+        def analysis_cancelled(self):
+            self.end_run('Cancelled')
+            self.text.setPlainText('Cancelled before report generation; partial extracted stream removed if cancelled during extraction.')
+    app=QApplication(sys.argv)
+    app.setStyle('Fusion')
+    LIGHT_STYLE = """
+        QWidget { background:#f5f7fb; color:#172b4d; font-family:'Segoe UI'; font-size:10pt; }
+        QLabel#pageTitle { font-size:23pt; font-weight:700; color:#102a43; }
+        QLabel#subtitle { color:#627d98; font-size:10pt; margin-bottom:8px; }
+        QGroupBox { background:white; border:1px solid #dbe4ee; border-radius:10px; margin-top:12px; padding:10px; font-weight:600; }
+        QGroupBox::title { subcontrol-origin:margin; left:12px; padding:0 6px; }
+        QLineEdit,QTextEdit,QTableWidget { background:white; color:#172b4d; border:1px solid #cbd5e1; border-radius:6px; padding:6px; selection-background-color:#2563eb; selection-color:#ffffff; }
+
+
+        QLineEdit:focus { border:2px solid #2563eb; }
+        QPushButton { background:white; border:1px solid #cbd5e1; border-radius:7px; padding:9px 14px; font-weight:600; }
+        QPushButton:hover { background:#eaf2ff; border-color:#60a5fa; }
+        QPushButton:disabled { color:#94a3b8; background:#edf2f7; }
+        QPushButton#primary { background:#2563eb; color:white; border:1px solid #2563eb; }
+        QPushButton#primary:hover { background:#1d4ed8; }
+        QPushButton#danger { color:#b42318; border-color:#fda29b; }
+        QProgressBar { background:#e2e8f0; border:0; border-radius:7px; height:16px; text-align:center; }
+        QProgressBar::chunk { background:#2563eb; border-radius:7px; }
+        QHeaderView::section { background:#eaf0f8; border:0; padding:8px; font-weight:600; }
+        QTableWidget { gridline-color:#e5eaf1; alternate-background-color:#f8fafc; }
+    """
+    DARK_STYLE = """
+        QWidget { background:#101827; color:#e5edf8; font-family:'Segoe UI'; font-size:10pt; }
+        QLabel#pageTitle { font-size:23pt; font-weight:700; color:#f8fafc; }
+        QLabel#subtitle { color:#9fb3c8; font-size:10pt; margin-bottom:8px; }
+        QGroupBox { background:#172336; border:1px solid #33445d; border-radius:10px; margin-top:12px; padding:10px; font-weight:600; }
+        QGroupBox::title { subcontrol-origin:margin; left:12px; padding:0 6px; }
+        QLineEdit,QTextEdit,QTableWidget { background:#1b2a40; color:#f1f5f9; border:1px solid #42536a; border-radius:6px; padding:6px; selection-background-color:#2563eb; selection-color:white; }
+
+
+        QLineEdit:focus { border:2px solid #60a5fa; }
+
+        QPushButton { background:#24364d; color:#e5edf8; border:1px solid #52647c; border-radius:7px; padding:9px 14px; font-weight:600; }
+        QPushButton:hover { background:#304967; border-color:#60a5fa; }
+        QPushButton:disabled { color:#8090a5; background:#1b2839; }
+        QPushButton#primary { background:#2563eb; color:white; border:1px solid #3b82f6; }
+        QPushButton#primary:hover { background:#1d4ed8; }
+        QPushButton#danger { color:#fda29b; border-color:#b45353; }
+        QProgressBar { background:#28374b; color:white; border:0; border-radius:7px; height:16px; text-align:center; }
+        QProgressBar::chunk { background:#3b82f6; border-radius:7px; }
+        QHeaderView::section { background:#283a52; color:#f1f5f9; border:0; padding:8px; font-weight:600; }
+        QTableWidget { gridline-color:#33445d; alternate-background-color:#213149; }
+        QScrollBar { background:#172336; }
+    """
+    def apply_theme(dark):
+        app.setStyleSheet(DARK_STYLE if dark else LIGHT_STYLE)
+        pal=app.palette()
+        fg='#f1f5f9' if dark else '#172b4d'
+        bg='#1b2a40' if dark else '#ffffff'
+        btn='#30445e' if dark else '#e2e8f0'
+        for role,color in ((QPalette.ColorRole.Base,bg),(QPalette.ColorRole.Text,fg),
+                           (QPalette.ColorRole.Button,btn),(QPalette.ColorRole.ButtonText,fg),
+                           (QPalette.ColorRole.WindowText,fg),
+                           (QPalette.ColorRole.Highlight,'#2563eb'),
+                           (QPalette.ColorRole.HighlightedText,'#ffffff')):
+            pal.setColor(role,QColor(color))
+        app.setPalette(pal)
+    apply_theme(False)
+    w=Window();w.go.setObjectName('primary');w.cancel_button.setObjectName('danger');w.theme_button.setChecked(QSettings('NativeETIAnalyzer','Desktop').value('dark_mode',False,type=bool));w.show();sys.exit(app.exec())
 
 if __name__=='__main__':
     a=argparse.ArgumentParser();a.add_argument('file',nargs='?');a.add_argument('--subchannel',type=int,default=0)
